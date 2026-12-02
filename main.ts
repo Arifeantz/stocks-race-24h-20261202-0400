@@ -6,14 +6,17 @@
 //      +100 bps while its 15-minute return is still positive and its close sits
 //      above its 240-minute average (a real uptrend, not a dead-cat bounce), buy
 //      in two legs (22.5% of equity each, second leg only if the surge is still
-//      alive a few bars later). Exit half at +150 bps, the rest when the close
-//      falls under its 60-minute average, at +300 bps, or at -80 bps.
+//      alive a few bars later). The surge must be FRESH — the 60-minute return
+//      crossed above the threshold within the last 5 bars — so the bot never
+//      chases a move that already peaked. Exit half at +150 bps, the rest when
+//      the close falls under its 60-minute average, at +300 bps, or at -80 bps.
 //   2. DIP SLEEVE (mean reversion, trade-count engine): when an asset's close
-//      sits 2 standard deviations under its 30-minute mean, the 60-minute trend
-//      is still up, and the asset is actually moving (30-minute range over 50 bps),
-//      buy a small slice (4% of equity). Exit at the mean, +60 bps, -50 bps, or
-//      after 30 bars. Small on purpose: dips are the noisiest signal here, so the
-//      sleeve is sized to buy guardrail trades cheaply, not to carry the PnL.
+//      sits 1.75 standard deviations under its 30-minute mean, the 60-minute
+//      trend is no worse than -50 bps, and the asset is actually moving
+//      (30-minute range over 30 bps), buy a small slice (4% of equity). Exit
+//      at the mean, +60 bps, -50 bps, or after 30 bars. Small on purpose: dips
+//      are the noisiest signal here, so the sleeve is sized to buy guardrail
+//      trades cheaply, not to carry the PnL.
 //   3. DRAWDOWN GOVERNOR: past 5% drawdown every new size is halved; past 10%
 //      no new entries at all. A 15-bar cooldown follows every exit so one bad
 //      signal cannot churn the account.
@@ -32,6 +35,11 @@ import { createInterface } from 'node:readline';
 const IGN60_BPS = 100;
 /** 15-minute return that must still be positive at ignition, in basis points. */
 const IGN15_BPS = 30;
+/** An ignition entry only counts while the surge is fresh: the 60-minute
+    return must have crossed above IGN60_BPS within this many bars, so the bot
+    never chases a surge that already peaked and faded (the losing re-entries
+    on the dev window were exactly that). */
+const IGN_FRESH_BARS = 5;
 /** 60-minute return that must still hold when the second leg is added, in bps. */
 const LEG2_60_BPS = 80;
 /** Bars between the two legs of one ignition entry. */
@@ -45,9 +53,11 @@ const CORE_TP_BPS = 300;
 /** Hard stop on an ignition position, in basis points. */
 const CORE_SL_BPS = -80;
 /** Dip sleeve entry: z-score of the close under its 30-minute mean. */
-const DIP_Z = -2.0;
+const DIP_Z = -1.75;
 /** Dip sleeve entry needs a 30-minute range of at least this many basis points. */
-const DIP_MIN_RANGE_BPS = 50;
+const DIP_MIN_RANGE_BPS = 30;
+/** Dip sleeve entry needs the 60-minute trend no worse than this, in bps. */
+const DIP_TREND_MIN_BPS = -50;
 /** Dip sleeve size, as basis points of equity. */
 const DIP_BPS = 400;
 /** Dip sleeve exits. */
@@ -63,8 +73,6 @@ const DD_HALF_BPS = 500;
 const DD_STOP_BPS = 1000;
 /** Per-order slippage cap, in basis points past the close it was decided on. */
 const MAX_SLIPPAGE_BPS = 100;
-/** Stop opening new positions this many bars before the window ends. */
-const END_TAIL_BARS = 10;
 /** History kept per symbol (covers the 240-bar trend filter). */
 const HISTORY_BARS = 300;
 
@@ -178,6 +186,8 @@ interface SymState {
   lastExitBar: number;
   /** Dip sleeve re-arm flag: false until the z-score recovers above DIP_REARM_Z. */
   dipArmed: boolean;
+  /** Recent 60-minute returns (basis points), oldest first, for freshness. */
+  r60History: number[];
 }
 
 const syms = new Map<string, SymState>();
@@ -195,6 +205,7 @@ function symState(symbol: string): SymState {
       halfTaken: false,
       lastExitBar: -1000000,
       dipArmed: true,
+      r60History: [],
     };
     syms.set(symbol, s);
   }
@@ -358,8 +369,10 @@ function decide(batch: Batch): Order[] {
     const r15 = retBps(st.closes, 15);
     const sma240 = sma(st.closes, 240);
 
-    // Ignition core: a strong 60-minute surge, still rising, above the long trend.
-    if (r60 !== null && r60 >= IGN60_BPS && r15 !== null && r15 >= IGN15_BPS && sma240 !== null && close > sma240) {
+    // Ignition core: a strong 60-minute surge, still rising, above the long
+    // trend — and fresh, crossed above the threshold within IGN_FRESH_BARS.
+    const crossedRecently = st.r60History.slice(0, -1).some((r) => r < IGN60_BPS);
+    if (r60 !== null && r60 >= IGN60_BPS && r15 !== null && r15 >= IGN15_BPS && sma240 !== null && close > sma240 && crossedRecently) {
       const room = (BigInt(caps.max_weight_bps) * equity) / BPS;
       let leg = (BigInt(LEG_BPS) * equity) / BPS / sizeFactor;
       if (leg > room) leg = room;
@@ -380,8 +393,8 @@ function decide(batch: Batch): Order[] {
       if (!st.dipArmed && z > DIP_REARM_Z) st.dipArmed = true;
       if (st.dipArmed) {
         const range = rangeBps(st.closes, 30);
-        const trendUp = r60trend !== null && r60trend > 0;
-        if (range !== null && range >= DIP_MIN_RANGE_BPS && trendUp) {
+        const trendOk = r60trend !== null && r60trend > DIP_TREND_MIN_BPS;
+        if (range !== null && range >= DIP_MIN_RANGE_BPS && trendOk) {
           let size = (BigInt(DIP_BPS) * equity) / BPS / sizeFactor;
           if (size > cash) size = cash;
           if (size >= minNotional && size > 0n) {
@@ -406,6 +419,11 @@ function applyBatch(batch: Batch): void {
     const st = symState(bar.symbol);
     st.closes.push(Number(bar.c));
     if (st.closes.length > HISTORY_BARS) st.closes.shift();
+    const r60 = retBps(st.closes, 60);
+    if (r60 !== null) {
+      st.r60History.push(r60);
+      if (st.r60History.length > IGN_FRESH_BARS + 1) st.r60History.shift();
+    }
   }
   // Fold fills in: track average entry price and which sleeve opened the trade.
   for (const fill of batch.fills) {
