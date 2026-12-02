@@ -6,19 +6,22 @@
 //      +100 bps while its 15-minute return is still positive and its close sits
 //      above its 240-minute average (a real uptrend, not a dead-cat bounce), buy
 //      in two legs (25% of equity each, second leg only if the surge is still
-//      alive a few bars later). A re-entry into a symbol the bot already traded
-//      needs a FRESH surge — the 60-minute return crossed above the threshold
-//      within the last 5 bars — so it never chases a move that already peaked
-//      after being stopped out of it. Exit half at +150 bps, the rest when
-//      the close falls under its 60-minute average, at +300 bps, or at -80 bps.
+//      alive a few bars later). Entries buy strength only — the close must sit
+//      within 25 bps of its 60-bar high — and a re-entry needs a fresh surge
+//      plus an hour since the last core exit in that symbol, so the bot never
+//      chases a move that already peaked after being stopped out of it. Exit
+//      half at +150 bps, the rest when the close falls under its 60-minute
+//      average, at +300 bps, or at -80 bps.
 //   2. DIP SLEEVE (mean reversion, trade-count engine): when an asset's close
 //      sits 2 standard deviations under its 30-minute mean, the 60-minute
 //      trend is no worse than -20 bps, and the asset is actually moving
-//      (30-minute range over 40 bps), buy a small slice (4% of equity). Exit
-//      at the mean, +60 bps, -50 bps, or after 30 bars, then wait 30 bars
-//      before the next dip in that symbol. Small on purpose: dips are the
-//      noisiest signal here, so the sleeve is sized to buy guardrail trades
-//      cheaply, not to carry the PnL.
+//      (30-minute range over 40 bps), buy a small slice (2.5% of equity). Exit
+//      at the mean, +40 bps, -30 bps, or after 15 bars, then wait 30 bars
+//      before the next dip in that symbol. It never fires while a surge is
+//      building, and it exits at once when an ignition fires, so a dip can
+//      never block the core. Small on purpose: dips are the noisiest signal
+//      here, so the sleeve is sized to buy guardrail trades cheaply, not to
+//      carry the PnL.
 //   3. DRAWDOWN GOVERNOR: past 5% drawdown every new size is halved; past 10%
 //      no new entries at all. A 15-bar cooldown follows every exit so one bad
 //      signal cannot churn the account.
@@ -37,11 +40,22 @@ import { createInterface } from 'node:readline';
 const IGN60_BPS = 100;
 /** 15-minute return that must still be positive at ignition, in basis points. */
 const IGN15_BPS = 30;
-/** An ignition entry only counts while the surge is fresh: the 60-minute
-    return must have crossed above IGN60_BPS within this many bars, so the bot
-    never chases a surge that already peaked and faded (the losing re-entries
-    on the dev window were exactly that). */
+/** An ignition re-entry only counts while the surge is fresh: the 60-minute
+    return must have crossed above IGN60_BPS within this many bars. */
 const IGN_FRESH_BARS = 5;
+/** An ignition entry only buys strength: the close must sit within this many
+    basis points of the highest close of the last 60 bars (a fresh high, not a
+    bounce well under the high — the losing late entries on the dev window
+    bought bounces 80+ bps under the high). */
+const BREAKOUT_TOL_BPS = 25;
+/** After a core exit, no new core entry in that symbol for this many bars:
+    being stopped out of a surge means the surge is done; only a genuinely new
+    setup an hour later counts. */
+const CORE_REENTRY_COOLDOWN_BARS = 60;
+/** A dip entry never fires while a surge is building (60-minute return at or
+    above this, in bps): the slot stays free for the ignition core, which a dip
+    position would otherwise block. */
+const DIP_SURGE_BLOCK_BPS = 70;
 /** 60-minute return that must still hold when the second leg is added, in bps. */
 const LEG2_60_BPS = 80;
 /** Bars between the two legs of one ignition entry. */
@@ -63,11 +77,11 @@ const DIP_TREND_MIN_BPS = -20;
 /** Cooldown after a dip exit before the next dip entry in the same symbol. */
 const DIP_COOLDOWN_BARS = 30;
 /** Dip sleeve size, as basis points of equity. */
-const DIP_BPS = 400;
+const DIP_BPS = 250;
 /** Dip sleeve exits. */
-const DIP_TP_BPS = 60;
-const DIP_SL_BPS = -50;
-const DIP_MAX_HOLD_BARS = 30;
+const DIP_TP_BPS = 40;
+const DIP_SL_BPS = -30;
+const DIP_MAX_HOLD_BARS = 15;
 /** Cooldown after any exit of a symbol, in bars. */
 const EXIT_COOLDOWN_BARS = 15;
 /** Dip re-arm: the z-score must recover above this before a new dip entry. */
@@ -194,6 +208,8 @@ interface SymState {
   r60History: number[];
   /** Whether this symbol already had an ignition entry this run. */
   coreTraded: boolean;
+  /** Last bar index at which this symbol exited a core position. */
+  lastCoreExitBar: number;
   /** Last bar index at which this symbol exited a dip position. */
   lastDipExitBar: number;
 }
@@ -215,6 +231,7 @@ function symState(symbol: string): SymState {
       dipArmed: true,
       r60History: [],
       coreTraded: false,
+      lastCoreExitBar: -1000000,
       lastDipExitBar: -1000000,
     };
     syms.set(symbol, s);
@@ -262,6 +279,31 @@ function rangeBps(values: number[], n: number): number | null {
   }
   if (lo <= 0) return null;
   return ((hi - lo) / lo) * 10000;
+}
+
+/** Highest close of the last n bars, or null. */
+function maxClose(values: number[], n: number): number | null {
+  if (values.length < n) return null;
+  let hi = -Infinity;
+  for (let i = values.length - n; i < values.length; i++) {
+    if (values[i] > hi) hi = values[i];
+  }
+  return hi;
+}
+
+/** The raw ignition signal for a symbol: a strong 60-minute surge, still
+    rising, above the 240-minute average, at a fresh 60-bar high. Entry gating
+    (re-entry cooldowns, freshness) is applied by the caller on top. */
+function ignitionSignal(st: SymState): boolean {
+  if (st.closes.length < 240) return false;
+  const close = st.closes[st.closes.length - 1];
+  const r60 = retBps(st.closes, 60);
+  const r15 = retBps(st.closes, 15);
+  const sma240 = sma(st.closes, 240);
+  const hi60 = maxClose(st.closes, 60);
+  if (r60 === null || r15 === null || sma240 === null || hi60 === null) return false;
+  const nearHigh = ((hi60 - close) / hi60) * 10000 <= BREAKOUT_TOL_BPS;
+  return r60 >= IGN60_BPS && r15 >= IGN15_BPS && close > sma240 && nearHigh;
 }
 
 function zScore(values: number[], n: number): number | null {
@@ -331,6 +373,7 @@ function decide(batch: Batch): Order[] {
         if (exitAll) {
           orders.push({ side: 'sell', client_id: nextClientId(), symbol, qty: held.qty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
           st.lastExitBar = barIndex;
+          st.lastCoreExitBar = barIndex;
           continue;
         }
         if (!st.halfTaken && gainBps >= HALF_TP_BPS) {
@@ -357,10 +400,12 @@ function decide(batch: Batch): Order[] {
           }
         }
       } else {
-        // Dip sleeve exit: back at the mean, at target/stop, or after max hold.
+        // Dip sleeve exit: back at the mean, at target/stop, after max hold —
+        // or at once when an ignition fires, so the dip never blocks the core.
         const mean30 = sma(st.closes, 30);
         const atMean = mean30 !== null && close >= mean30;
-        if (gainBps >= DIP_TP_BPS || gainBps <= DIP_SL_BPS || atMean || st.heldBars >= DIP_MAX_HOLD_BARS) {
+        const ignitionNow = ignitionSignal(st);
+        if (gainBps >= DIP_TP_BPS || gainBps <= DIP_SL_BPS || atMean || st.heldBars >= DIP_MAX_HOLD_BARS || ignitionNow) {
           orders.push({ side: 'sell', client_id: nextClientId(), symbol, qty: held.qty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
           st.lastExitBar = barIndex;
           st.lastDipExitBar = barIndex;
@@ -381,12 +426,12 @@ function decide(batch: Batch): Order[] {
     const sma240 = sma(st.closes, 240);
 
     // Ignition core: a strong 60-minute surge, still rising, above the long
-    // trend. A RE-ENTRY into the same symbol additionally needs a fresh surge
-    // (the 60-minute return crossed above the threshold within IGN_FRESH_BARS),
-    // so the bot never chases a move that already peaked after being stopped
-    // out of it; a first entry takes any live surge.
+    // trend, at a fresh high. A RE-ENTRY additionally needs a fresh surge and
+    // an hour since the last core exit, so the bot never chases a move that
+    // already peaked after being stopped out of it.
     const crossedRecently = st.r60History.slice(0, -1).some((r) => r < IGN60_BPS);
-    if (r60 !== null && r60 >= IGN60_BPS && r15 !== null && r15 >= IGN15_BPS && sma240 !== null && close > sma240 && (!st.coreTraded || crossedRecently)) {
+    const reentryOk = !st.coreTraded || (crossedRecently && barIndex - st.lastCoreExitBar >= CORE_REENTRY_COOLDOWN_BARS);
+    if (ignitionSignal(st) && reentryOk) {
       const room = (BigInt(caps.max_weight_bps) * equity) / BPS;
       let leg = (BigInt(LEG_BPS) * equity) / BPS / sizeFactor;
       if (leg > room) leg = room;
@@ -411,7 +456,8 @@ function decide(batch: Batch): Order[] {
       if (st.dipArmed && barIndex - st.lastDipExitBar >= DIP_COOLDOWN_BARS) {
         const range = rangeBps(st.closes, 30);
         const trendOk = r60trend !== null && r60trend > DIP_TREND_MIN_BPS;
-        if (range !== null && range >= DIP_MIN_RANGE_BPS && trendOk) {
+        const noSurgeBuilding = r60trend === null || r60trend < DIP_SURGE_BLOCK_BPS;
+        if (range !== null && range >= DIP_MIN_RANGE_BPS && trendOk && noSurgeBuilding) {
           let size = (BigInt(DIP_BPS) * equity) / BPS / sizeFactor;
           if (size > cash) size = cash;
           if (size >= minNotional && size > 0n) {
