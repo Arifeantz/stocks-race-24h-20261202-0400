@@ -5,18 +5,20 @@
 //   1. IGNITION CORE (profit engine): when an asset's 60-minute return reaches
 //      +100 bps while its 15-minute return is still positive and its close sits
 //      above its 240-minute average (a real uptrend, not a dead-cat bounce), buy
-//      in two legs (22.5% of equity each, second leg only if the surge is still
-//      alive a few bars later). The surge must be FRESH — the 60-minute return
-//      crossed above the threshold within the last 5 bars — so the bot never
-//      chases a move that already peaked. Exit half at +150 bps, the rest when
+//      in two legs (25% of equity each, second leg only if the surge is still
+//      alive a few bars later). A re-entry into a symbol the bot already traded
+//      needs a FRESH surge — the 60-minute return crossed above the threshold
+//      within the last 5 bars — so it never chases a move that already peaked
+//      after being stopped out of it. Exit half at +150 bps, the rest when
 //      the close falls under its 60-minute average, at +300 bps, or at -80 bps.
 //   2. DIP SLEEVE (mean reversion, trade-count engine): when an asset's close
-//      sits 1.75 standard deviations under its 30-minute mean, the 60-minute
-//      trend is no worse than -50 bps, and the asset is actually moving
-//      (30-minute range over 30 bps), buy a small slice (4% of equity). Exit
-//      at the mean, +60 bps, -50 bps, or after 30 bars. Small on purpose: dips
-//      are the noisiest signal here, so the sleeve is sized to buy guardrail
-//      trades cheaply, not to carry the PnL.
+//      sits 2 standard deviations under its 30-minute mean, the 60-minute
+//      trend is no worse than -20 bps, and the asset is actually moving
+//      (30-minute range over 40 bps), buy a small slice (4% of equity). Exit
+//      at the mean, +60 bps, -50 bps, or after 30 bars, then wait 30 bars
+//      before the next dip in that symbol. Small on purpose: dips are the
+//      noisiest signal here, so the sleeve is sized to buy guardrail trades
+//      cheaply, not to carry the PnL.
 //   3. DRAWDOWN GOVERNOR: past 5% drawdown every new size is halved; past 10%
 //      no new entries at all. A 15-bar cooldown follows every exit so one bad
 //      signal cannot churn the account.
@@ -44,8 +46,8 @@ const IGN_FRESH_BARS = 5;
 const LEG2_60_BPS = 80;
 /** Bars between the two legs of one ignition entry. */
 const LEG_GAP_BARS = 3;
-/** Each ignition leg, as basis points of equity (two legs = 45% max). */
-const LEG_BPS = 2250;
+/** Each ignition leg, as basis points of equity (two legs = 50% max). */
+const LEG_BPS = 2500;
 /** Take half the ignition position off at this gain, in basis points. */
 const HALF_TP_BPS = 150;
 /** Hard take-profit on an ignition position, in basis points. */
@@ -53,11 +55,13 @@ const CORE_TP_BPS = 300;
 /** Hard stop on an ignition position, in basis points. */
 const CORE_SL_BPS = -80;
 /** Dip sleeve entry: z-score of the close under its 30-minute mean. */
-const DIP_Z = -1.75;
+const DIP_Z = -2.0;
 /** Dip sleeve entry needs a 30-minute range of at least this many basis points. */
-const DIP_MIN_RANGE_BPS = 30;
+const DIP_MIN_RANGE_BPS = 40;
 /** Dip sleeve entry needs the 60-minute trend no worse than this, in bps. */
-const DIP_TREND_MIN_BPS = -50;
+const DIP_TREND_MIN_BPS = -20;
+/** Cooldown after a dip exit before the next dip entry in the same symbol. */
+const DIP_COOLDOWN_BARS = 30;
 /** Dip sleeve size, as basis points of equity. */
 const DIP_BPS = 400;
 /** Dip sleeve exits. */
@@ -188,6 +192,10 @@ interface SymState {
   dipArmed: boolean;
   /** Recent 60-minute returns (basis points), oldest first, for freshness. */
   r60History: number[];
+  /** Whether this symbol already had an ignition entry this run. */
+  coreTraded: boolean;
+  /** Last bar index at which this symbol exited a dip position. */
+  lastDipExitBar: number;
 }
 
 const syms = new Map<string, SymState>();
@@ -206,6 +214,8 @@ function symState(symbol: string): SymState {
       lastExitBar: -1000000,
       dipArmed: true,
       r60History: [],
+      coreTraded: false,
+      lastDipExitBar: -1000000,
     };
     syms.set(symbol, s);
   }
@@ -353,6 +363,7 @@ function decide(batch: Batch): Order[] {
         if (gainBps >= DIP_TP_BPS || gainBps <= DIP_SL_BPS || atMean || st.heldBars >= DIP_MAX_HOLD_BARS) {
           orders.push({ side: 'sell', client_id: nextClientId(), symbol, qty: held.qty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
           st.lastExitBar = barIndex;
+          st.lastDipExitBar = barIndex;
           st.dipArmed = false;
           continue;
         }
@@ -370,9 +381,12 @@ function decide(batch: Batch): Order[] {
     const sma240 = sma(st.closes, 240);
 
     // Ignition core: a strong 60-minute surge, still rising, above the long
-    // trend — and fresh, crossed above the threshold within IGN_FRESH_BARS.
+    // trend. A RE-ENTRY into the same symbol additionally needs a fresh surge
+    // (the 60-minute return crossed above the threshold within IGN_FRESH_BARS),
+    // so the bot never chases a move that already peaked after being stopped
+    // out of it; a first entry takes any live surge.
     const crossedRecently = st.r60History.slice(0, -1).some((r) => r < IGN60_BPS);
-    if (r60 !== null && r60 >= IGN60_BPS && r15 !== null && r15 >= IGN15_BPS && sma240 !== null && close > sma240 && crossedRecently) {
+    if (r60 !== null && r60 >= IGN60_BPS && r15 !== null && r15 >= IGN15_BPS && sma240 !== null && close > sma240 && (!st.coreTraded || crossedRecently)) {
       const room = (BigInt(caps.max_weight_bps) * equity) / BPS;
       let leg = (BigInt(LEG_BPS) * equity) / BPS / sizeFactor;
       if (leg > room) leg = room;
@@ -381,17 +395,20 @@ function decide(batch: Batch): Order[] {
         orders.push({ side: 'buy', client_id: nextClientId(), symbol, notional_quote_units: leg.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
         st.legsLeft = 1;
         st.legNextBar = barIndex + LEG_GAP_BARS;
+        st.coreTraded = true;
         continue;
       }
     }
 
-    // Dip sleeve: a 2-sigma dip inside an uptrend, on an asset that is moving.
+    // Dip sleeve: a 2-sigma dip inside a roughly flat-or-better trend, on an
+    // asset that is actually moving. Paced by its own 30-bar cooldown so one
+    // choppy stretch cannot churn the account.
     const z = zScore(st.closes, 30);
     const r60trend = r60;
-    if (z !== null && z < DIP_Z && z !== null) {
+    if (z !== null && z < DIP_Z) {
       // Re-arm tracking: a fresh dip only counts once the z-score has recovered.
       if (!st.dipArmed && z > DIP_REARM_Z) st.dipArmed = true;
-      if (st.dipArmed) {
+      if (st.dipArmed && barIndex - st.lastDipExitBar >= DIP_COOLDOWN_BARS) {
         const range = rangeBps(st.closes, 30);
         const trendOk = r60trend !== null && r60trend > DIP_TREND_MIN_BPS;
         if (range !== null && range >= DIP_MIN_RANGE_BPS && trendOk) {
